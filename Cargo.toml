@@ -1,0 +1,9 @@
+[package]
+name = "chaos-module-resource-monitor"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Chaos module: CPU / memory / storage utilisation sampling"
+
+[lib]
+crate-type = ["rlib"]

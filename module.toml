@@ -1,0 +1,22 @@
+# Chaos module manifest.
+# The loader-facing fields (entry symbol, ABI version, machine constraints) are
+# fixed here; the loading mechanism itself is still under validation, so this
+# manifest describes intent, not a verified dynamic-load contract.
+
+schema = 1
+id = "resource_monitor"
+display_name = "资源占用检测"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[entry]
+symbol = "chaos_module_init"
+sdk_abi = 1
+
+[capabilities]
+provides = ["metrics.cpu", "metrics.memory"]
+requires = ["sdk.metrics.publish", "sdk.fs.read"]
+
+[ui]
+page = true
+title = "资源占用检测"
