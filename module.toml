@@ -14,9 +14,9 @@ symbol = "chaos_module_init"
 sdk_abi = 1
 
 [capabilities]
-provides = ["metrics.cpu", "metrics.memory"]
-requires = ["sdk.metrics.publish", "sdk.fs.read"]
+provides = ["metrics.cpu", "metrics.memory", "metrics.storage"]
+requires = ["sdk.metrics.publish.v1", "sdk.fs.read"]
 
 [ui]
-page = true
+page = false
 title = "资源占用检测"

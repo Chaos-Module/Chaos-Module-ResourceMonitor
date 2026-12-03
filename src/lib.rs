@@ -1,173 +1,203 @@
-//! Chaos module: resource utilisation sampling (Apache-2.0).
-//!
-//! The module never touches a firmware address. File reads and result
-//! publication go through host-forwarded `chaos_*` symbols, so switching from
-//! today's static link to P2's dynamic loading only changes where those symbols
-//! resolve — not this code.
-//!
-//! Sampling rules that matter more than the arithmetic:
-//!
-//! * CPU is a *delta* between two samples. Reporting `/proc/stat` since boot
-//!   would show a flat average that almost never moves.
-//! * Every failure path publishes nothing. The homepage then keeps showing
-//!   `--`, which is honest; a fabricated percentage is not.
-
+//! NuttX procfs resource sampling through the host file API (Apache-2.0).
+//! No firmware addresses or private memory layouts are used by this module.
 #![no_std]
 
 extern "C" {
-    /// Read a whole small file. Returns bytes read, or a negative value.
     fn chaos_fs_read(path: *const u8, out: *mut u8, cap: u32) -> i32;
-    /// Publish a sample to the host. A negative `cpu_pct` means "unknown".
-    fn chaos_metrics_publish(cpu_pct: i32, mem_used_kb: u32, mem_total_kb: u32);
+    /// CPU in tenths of a percent; capacities in KiB. Each unavailable metric
+    /// is invalidated independently (-1 for CPU, zero total for capacities).
+    fn chaos_resource_publish_v1(cpu_tenths: i32, memory_used: u32, memory_total: u32,
+        storage_used: u32, storage_total: u32);
 }
 
-const STAT_PATH: &[u8] = b"/proc/stat\0";
-const MEMINFO_PATH: &[u8] = b"/proc/meminfo\0";
-const BUF_CAP: usize = 3072;
+const CPU: &[u8] = b"/proc/cpuload\0";
+const MEMORY: &[u8] = b"/proc/meminfo\0";
+const STORAGE: &[u8] = b"/proc/fs/usage\0";
 
-static mut BUF: [u8; BUF_CAP] = [0; BUF_CAP];
-static mut LAST_TOTAL: u32 = 0;
-static mut LAST_IDLE: u32 = 0;
-static mut HAVE_LAST: bool = false;
-
-/// Called by the host once, before the first `tick`.
 #[no_mangle]
 pub extern "C" fn chaos_module_init() {
-    unsafe {
-        *core::ptr::addr_of_mut!(HAVE_LAST) = false;
-        *core::ptr::addr_of_mut!(LAST_TOTAL) = 0;
-        *core::ptr::addr_of_mut!(LAST_IDLE) = 0;
-    }
+    unsafe { chaos_resource_publish_v1(-1, 0, 0, 0, 0); }
 }
 
-fn read_file(path: &[u8]) -> Option<&'static [u8]> {
-    unsafe {
-        let buf = core::ptr::addr_of_mut!(BUF) as *mut u8;
-        let n = chaos_fs_read(path.as_ptr(), buf, BUF_CAP as u32);
-        if n <= 0 {
-            return None;
-        }
-        Some(core::slice::from_raw_parts(buf, n as usize))
-    }
+fn tokens(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    line.split(u8::is_ascii_whitespace).filter(|token| !token.is_empty())
 }
 
-/// Parse a decimal run starting at `*pos`, advancing past it.
-fn take_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
-    while *pos < buf.len() && (buf[*pos] == b' ' || buf[*pos] == b'\t') {
-        *pos += 1;
-    }
-    let start = *pos;
-    let mut value: u32 = 0;
-    while *pos < buf.len() && buf[*pos].is_ascii_digit() {
-        value = value.saturating_mul(10).saturating_add((buf[*pos] - b'0') as u32);
-        *pos += 1;
-    }
-    if *pos == start {
-        None
-    } else {
-        Some(value)
-    }
+fn decimal(token: &[u8]) -> Option<u32> {
+    if token.is_empty() { return None; }
+    token.iter().try_fold(0u32, |value, &c| {
+        if !c.is_ascii_digit() { return None; }
+        value.checked_mul(10)?.checked_add(u32::from(c - b'0'))
+    })
 }
 
-/// Total and idle jiffies from the aggregate `cpu` line of /proc/stat.
-fn read_cpu_jiffies() -> Option<(u32, u32)> {
-    let buf = read_file(STAT_PATH)?;
-    // First line must be the aggregate "cpu " row.
-    if !buf.starts_with(b"cpu ") {
-        return None;
+// The kernel has already sampled the busy ratio. Do not apply Linux jiffy
+// arithmetic or subtract it from 100 a second time.
+fn cpu_tenths(bytes: &[u8]) -> Option<u32> {
+    let mut sum = 0u32;
+    let mut count = 0;
+    for line in bytes.split(|&c| c == b'\n') {
+        let mut fields = tokens(line);
+        let Some(field) = fields.next() else { continue; };
+        if fields.next().is_some() { return None; }
+        let value = field.strip_suffix(b"%")?;
+        let mut parts = value.split(|&c| c == b'.');
+        let whole = decimal(parts.next()?)?;
+        let fractional = match parts.next() {
+            Some(digit) if digit.len() == 1 => decimal(digit)?,
+            Some(_) => return None,
+            None => 0,
+        };
+        if parts.next().is_some() { return None; }
+        let value = whole.checked_mul(10)?.checked_add(fractional)?;
+        if value > 1000 { return None; }
+        sum = sum.checked_add(value)?;
+        count += 1;
     }
-    let mut pos = 3usize;
-    let user = take_u32(buf, &mut pos)?;
-    let nice = take_u32(buf, &mut pos)?;
-    let system = take_u32(buf, &mut pos)?;
-    let idle = take_u32(buf, &mut pos)?;
-    // iowait..steal are optional in older kernels; sum what is present.
-    let mut extra_active: u32 = 0;
-    let mut extra_idle: u32 = 0;
-    for field in 0..4 {
-        match take_u32(buf, &mut pos) {
-            Some(v) => {
-                if field == 0 {
-                    extra_idle = v; // iowait counts as idle time
-                } else {
-                    extra_active = extra_active.saturating_add(v);
-                }
-            }
-            None => break,
-        }
-    }
-    let idle_total = idle.saturating_add(extra_idle);
-    let total = user
-        .saturating_add(nice)
-        .saturating_add(system)
-        .saturating_add(idle_total)
-        .saturating_add(extra_active);
-    Some((total, idle_total))
+    if count == 0 { None } else { Some(sum / count) }
 }
 
-/// MemTotal and MemAvailable in kB.
-fn read_memory_kb() -> Option<(u32, u32)> {
-    let buf = read_file(MEMINFO_PATH)?;
-    let mut total: Option<u32> = None;
-    let mut available: Option<u32> = None;
-
-    for line in buf.split(|b| *b == b'\n') {
-        if total.is_none() && line.starts_with(b"MemTotal:") {
-            total = value_after_colon(line);
-        } else if available.is_none() && line.starts_with(b"MemAvailable:") {
-            available = value_after_colon(line);
-        } else if available.is_none() && line.starts_with(b"MemFree:") {
-            // Fallback for kernels without MemAvailable; MemFree understates
-            // what is actually reclaimable, so it is only used when needed.
-            available = value_after_colon(line);
-        }
-        if total.is_some() && available.is_some() {
-            break;
-        }
+// NuttX names the user heap at the end of its row. Other heaps and Linux
+// MemTotal/MemAvailable fields must never be mistaken for the user heap.
+fn memory_kib(bytes: &[u8]) -> Option<(u32, u32)> {
+    for line in bytes.split(|&c| c == b'\n') {
+        if tokens(line).last() != Some(b"Umem".as_slice()) { continue; }
+        let mut fields = tokens(line);
+        let total = decimal(fields.next()?)?;
+        let used = decimal(fields.next()?)?;
+        let free = decimal(fields.next()?)?;
+        // Seven numeric columns precede the heap name in this procfs schema.
+        for _ in 0..4 { decimal(fields.next()?)?; }
+        if fields.next() != Some(b"Umem".as_slice()) || fields.next().is_some()
+            || total < 1024 || used > total || free > total { return None; }
+        return Some((used / 1024, total / 1024));
     }
-
-    match (total, available) {
-        (Some(t), Some(a)) if t > 0 && a <= t => Some((t, a)),
-        _ => None,
-    }
+    None
 }
 
-fn value_after_colon(line: &[u8]) -> Option<u32> {
-    let colon = line.iter().position(|b| *b == b':')?;
-    let mut pos = colon + 1;
-    take_u32(line, &mut pos)
+fn size_kib(token: &[u8]) -> Option<u32> {
+    let (&last, _) = token.split_last()?;
+    let (number, unit) = if last.is_ascii_alphabetic() {
+        (&token[..token.len() - 1], last.to_ascii_uppercase())
+    } else { (token, b'B') };
+    let mut parts = number.split(|&c| c == b'.');
+    let whole = decimal(parts.next()?)?;
+    let fraction = parts.next();
+    if parts.next().is_some() { return None; }
+    let (fraction, divisor) = match fraction {
+        Some(digits) if (1..=3).contains(&digits.len()) =>
+            (decimal(digits)?, 10u32.pow(digits.len() as u32)),
+        Some(_) => return None,
+        None => (0, 1),
+    };
+    let multiplier: u32 = match unit {
+        b'B' => return Some(whole / 1024),
+        b'K' => 1, b'M' => 1024, b'G' => 1024 * 1024, b'T' => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    // Split before multiplying to avoid u64 division/runtime dependencies.
+    let partial = (multiplier / divisor).checked_mul(fraction)?
+        .checked_add((multiplier % divisor) * fraction / divisor)?;
+    whole.checked_mul(multiplier)?.checked_add(partial)
 }
 
-/// One sampling pass. The host calls this from its timer.
+fn storage_kib(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut root = None;
+    for line in bytes.split(|&c| c == b'\n') {
+        let mut fields = tokens(line);
+        let Some(_filesystem) = fields.next() else { continue; };
+        let (Some(total), Some(used), Some(available), Some(mount)) =
+            (fields.next(), fields.next(), fields.next(), fields.next()) else { continue; };
+        if fields.next().is_some() || (mount != b"/data" && mount != b"/") { continue; }
+        let total = size_kib(total)?;
+        let used = size_kib(used)?;
+        let available = size_kib(available)?;
+        if total == 0 || used > total || available > total { return None; }
+        let usage = (used, total);
+        if mount == b"/data" { return Some(usage); }
+        root = Some(usage);
+    }
+    root
+}
+
+fn read<'a>(path: &[u8], buffer: &'a mut [u8]) -> Option<&'a [u8]> {
+    let length = unsafe { chaos_fs_read(path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    // A full buffer may have cut a row. Never treat truncated procfs as a sample.
+    if length <= 0 || length as usize >= buffer.len() { return None; }
+    Some(&buffer[..length as usize])
+}
+
 #[no_mangle]
 pub extern "C" fn chaos_module_tick() {
-    let mut cpu_pct: i32 = -1;
+    let mut buffer = [0u8; 1024];
+    let cpu = read(CPU, &mut buffer[..64]).and_then(cpu_tenths).map(|n| n as i32).unwrap_or(-1);
+    let (memory_used, memory_total) = read(MEMORY, &mut buffer).and_then(memory_kib).unwrap_or((0, 0));
+    let (storage_used, storage_total) = read(STORAGE, &mut buffer).and_then(storage_kib).unwrap_or((0, 0));
+    unsafe { chaos_resource_publish_v1(cpu, memory_used, memory_total, storage_used, storage_total); }
+}
 
-    if let Some((total, idle)) = read_cpu_jiffies() {
-        unsafe {
-            let have_last = *core::ptr::addr_of!(HAVE_LAST);
-            if have_last {
-                let prev_total = *core::ptr::addr_of!(LAST_TOTAL);
-                let prev_idle = *core::ptr::addr_of!(LAST_IDLE);
-                let d_total = total.wrapping_sub(prev_total);
-                let d_idle = idle.wrapping_sub(prev_idle);
-                // Two samples ~2 s apart at 100 Hz is a few hundred ticks, so the
-                // *100 cannot overflow. A zero delta means the clock did not
-                // advance: report unknown rather than a made-up 0 %.
-                if d_total > 0 && d_idle <= d_total {
-                    cpu_pct = ((d_total - d_idle) * 100 / d_total) as i32;
-                }
-            }
-            *core::ptr::addr_of_mut!(LAST_TOTAL) = total;
-            *core::ptr::addr_of_mut!(LAST_IDLE) = idle;
-            *core::ptr::addr_of_mut!(HAVE_LAST) = true;
-        }
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{vec::Vec, sync::Mutex};
+    static STATE: Mutex<(bool, Vec<(i32, u32, u32, u32, u32)>)> = Mutex::new((false, Vec::new()));
+
+    #[no_mangle]
+    unsafe extern "C" fn chaos_fs_read(path: *const u8, out: *mut u8, cap: u32) -> i32 {
+        if STATE.lock().unwrap().0 { return -1; }
+        let path = core::ffi::CStr::from_ptr(path.cast()).to_bytes();
+        let data: &[u8] = match path {
+            b"/proc/cpuload" => b" 67.5%\n",
+            b"/proc/meminfo" => b"total used free other heaps\n4096 3072 1024 0 0 0 0 Kmem\n8192 2048 6144 0 0 0 0 Umem\n",
+            b"/proc/fs/usage" => b"  Filesystem Size Used Available Mounted on\n  littlefs 128M 48M 80M /data\n",
+            _ => panic!("unexpected resource path"),
+        };
+        assert!(data.len() < cap as usize);
+        core::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+        data.len() as i32
+    }
+    #[no_mangle]
+    extern "C" fn chaos_resource_publish_v1(cpu: i32, mu: u32, mt: u32, su: u32, st: u32) {
+        STATE.lock().unwrap().1.push((cpu, mu, mt, su, st));
     }
 
-    let (used_kb, total_kb) = match read_memory_kb() {
-        Some((t, a)) => (t - a, t),
-        None => (0, 0),
-    };
-
-    unsafe { chaos_metrics_publish(cpu_pct, used_kb, total_kb) };
+    #[test]
+    fn first_tick_has_three_real_metrics_and_failures_invalidate_them() {
+        chaos_module_init();
+        chaos_module_tick();
+        assert_eq!(STATE.lock().unwrap().1.last(), Some(&(675, 2, 8, 48*1024, 128*1024)));
+        STATE.lock().unwrap().0 = true;
+        chaos_module_tick();
+        assert_eq!(STATE.lock().unwrap().1.last(), Some(&(-1, 0, 0, 0, 0)));
+    }
+    #[test]
+    fn percent_is_already_busy_and_retains_its_decimal() {
+        assert_eq!(cpu_tenths(b" 0.0%\n"), Some(0));
+        assert_eq!(cpu_tenths(b"100.0%\n"), Some(1000));
+        assert_eq!(cpu_tenths(b"25.5%\n75.5%\n"), Some(505));
+        for data in [b"101.0%".as_slice(), b"foo", b"67.55%", b"", b"67.0% extra"] {
+            assert_eq!(cpu_tenths(data), None);
+        }
+    }
+    #[test]
+    fn user_heap_is_selected_by_exact_name_and_bytes_are_converted() {
+        assert_eq!(memory_kib(b"9000 8000 1000 0 0 0 0 Kmem\n8192 2048 6144 1 2 3 4 Umem\n"), Some((2,8)));
+        for data in [b"8192 2048 6144 OtherUmem".as_slice(), b"8192 9000 0 0 0 0 0 Umem",
+            b"8192 bad 0 0 0 0 0 Umem", b"MemTotal: 8192 kB\nMemFree: 6144 kB", b"8192 2048 6144 Umem"] {
+            assert_eq!(memory_kib(data), None);
+        }
+    }
+    #[test]
+    fn storage_selects_data_mount_and_understands_each_units_column() {
+        assert_eq!(storage_kib(b"littlefs 1G 256M 768M /\nromfs 99M 1M 98M /system\nlittlefs 128M 49152K 80M /data\n"), Some((49152,131072)));
+        assert_eq!(storage_kib(b"littlefs 2G 1G 1G /"), Some((1048576,2097152)));
+        assert_eq!(size_kib(b"2.5G"), Some(2621440));
+        assert_eq!(size_kib(b"1024B"), Some(1));
+        assert_eq!(size_kib(b"4294967296T"), None);
+        assert_eq!(storage_kib(b"littlefs 8M 9M 0M /data"), None);
+        assert_eq!(storage_kib(b"littlefs 8Z 2M 6M /data"), None);
+        assert_eq!(storage_kib(b"littlefs 8M 2M 6M /unrelated"), None);
+    }
 }
