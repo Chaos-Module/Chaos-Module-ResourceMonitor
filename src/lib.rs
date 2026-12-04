@@ -57,18 +57,21 @@ fn cpu_tenths(bytes: &[u8]) -> Option<u32> {
     if count == 0 { None } else { Some(sum / count) }
 }
 
-// NuttX names the user heap at the end of its row. Other heaps and Linux
-// MemTotal/MemAvailable fields must never be mistaken for the user heap.
+// NuttX procfs has both name-last/seven-column and name-first/six-column
+// schemas. Select the exact user heap in either, never another heap or Linux
+// MemTotal/MemAvailable. Both schemas report capacities in bytes.
 fn memory_kib(bytes: &[u8]) -> Option<(u32, u32)> {
     for line in bytes.split(|&c| c == b'\n') {
-        if tokens(line).last() != Some(b"Umem".as_slice()) { continue; }
         let mut fields = tokens(line);
-        let total = decimal(fields.next()?)?;
+        let Some(first) = fields.next() else { continue; };
+        let name_first = first == b"Umem:";
+        if !name_first && tokens(line).last() != Some(b"Umem".as_slice()) { continue; }
+        let total = decimal(if name_first { fields.next()? } else { first })?;
         let used = decimal(fields.next()?)?;
         let free = decimal(fields.next()?)?;
-        // Seven numeric columns precede the heap name in this procfs schema.
-        for _ in 0..4 { decimal(fields.next()?)?; }
-        if fields.next() != Some(b"Umem".as_slice()) || fields.next().is_some()
+        let remaining_columns = if name_first { 3 } else { 4 };
+        for _ in 0..remaining_columns { decimal(fields.next()?)?; }
+        if (!name_first && fields.next() != Some(b"Umem".as_slice())) || fields.next().is_some()
             || total < 1024 || used > total || free > total { return None; }
         return Some((used / 1024, total / 1024));
     }
@@ -142,15 +145,20 @@ extern crate std;
 mod tests {
     use super::*;
     use std::{vec::Vec, sync::Mutex};
-    static STATE: Mutex<(bool, Vec<(i32, u32, u32, u32, u32)>)> = Mutex::new((false, Vec::new()));
+    static STATE: Mutex<(u8, Vec<(i32, u32, u32, u32, u32)>)> = Mutex::new((0, Vec::new()));
 
     #[no_mangle]
     unsafe extern "C" fn chaos_fs_read(path: *const u8, out: *mut u8, cap: u32) -> i32 {
-        if STATE.lock().unwrap().0 { return -1; }
+        let sample = STATE.lock().unwrap().0;
+        if sample == 2 { return -1; }
         let path = core::ffi::CStr::from_ptr(path.cast()).to_bytes();
         let data: &[u8] = match path {
             b"/proc/cpuload" => b" 67.5%\n",
-            b"/proc/meminfo" => b"total used free other heaps\n4096 3072 1024 0 0 0 0 Kmem\n8192 2048 6144 0 0 0 0 Umem\n",
+            b"/proc/meminfo" => match sample {
+                1 => b"        Kmem:    1048576     262144     786432     131072     20      8\n        Umem:   16777216    6291456   10485760    4194304     10      4\n",
+                3 => b"        Umem:   16777216        bad   10485760    4194304     10      4\n",
+                _ => b"total used free other heaps\n4096 3072 1024 0 0 0 0 Kmem\n8192 2048 6144 0 0 0 0 Umem\n",
+            },
             b"/proc/fs/usage" => b"  Filesystem Size Used Available Mounted on\n  littlefs 128M 48M 80M /data\n",
             _ => panic!("unexpected resource path"),
         };
@@ -168,7 +176,13 @@ mod tests {
         chaos_module_init();
         chaos_module_tick();
         assert_eq!(STATE.lock().unwrap().1.last(), Some(&(675, 2, 8, 48*1024, 128*1024)));
-        STATE.lock().unwrap().0 = true;
+        STATE.lock().unwrap().0 = 1;
+        chaos_module_tick();
+        assert_eq!(STATE.lock().unwrap().1.last(), Some(&(675, 6*1024, 16*1024, 48*1024, 128*1024)));
+        STATE.lock().unwrap().0 = 3;
+        chaos_module_tick();
+        assert_eq!(STATE.lock().unwrap().1.last(), Some(&(675, 0, 0, 48*1024, 128*1024)));
+        STATE.lock().unwrap().0 = 2;
         chaos_module_tick();
         assert_eq!(STATE.lock().unwrap().1.last(), Some(&(-1, 0, 0, 0, 0)));
     }
@@ -186,6 +200,25 @@ mod tests {
         assert_eq!(memory_kib(b"9000 8000 1000 0 0 0 0 Kmem\n8192 2048 6144 1 2 3 4 Umem\n"), Some((2,8)));
         for data in [b"8192 2048 6144 OtherUmem".as_slice(), b"8192 9000 0 0 0 0 0 Umem",
             b"8192 bad 0 0 0 0 0 Umem", b"MemTotal: 8192 kB\nMemFree: 6144 kB", b"8192 2048 6144 Umem"] {
+            assert_eq!(memory_kib(data), None);
+        }
+    }
+    #[test]
+    fn name_first_heap_schema_selects_only_user_bytes() {
+        let sample = b"                    total       used       free    largest  nused  nfree\n        Kmem:    1048576     262144     786432     131072     20      8\n        Umem:   16777216    6291456   10485760    4194304     10      4\n   img_cache:   13631488    8388608    5242880    1048576     12      2\n";
+        assert_eq!(memory_kib(sample), Some((6144, 16384)));
+        assert_eq!(memory_kib(b"\tUmem:\t8193 2049 6144 1024 2 1\r\n"), Some((2, 8)));
+        assert_eq!(memory_kib(b"Umem: 8192 0 8192 8192 0 1\n"), Some((0, 8)));
+    }
+    #[test]
+    fn name_first_heap_schema_rejects_missing_corrupt_and_extra_columns() {
+        for data in [b"Kmem: 8192 2048 6144 1024 2 1".as_slice(),
+            b"OtherUmem: 8192 2048 6144 1024 2 1", b"Umem 8192 2048 6144 1024 2 1",
+            b"Umem: 8192 2048 6144 1024 2", b"Umem: 8192 2048 6144 1024 2 1 0",
+            b"Umem: 8192 bad 6144 1024 2 1", b"Umem: 8192 2048 6144 bad 2 1",
+            b"Umem: 8192 2048 6144 1024 -2 1", b"Umem: 8192 9000 0 1024 2 1",
+            b"Umem: 8192 2048 9000 1024 2 1", b"Umem: 0 0 0 0 0 0",
+            b"Umem: 4294967296 2048 6144 1024 2 1"] {
             assert_eq!(memory_kib(data), None);
         }
     }
