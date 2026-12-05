@@ -7,3 +7,6 @@ description = "Chaos module: CPU / memory / storage utilisation sampling"
 
 [lib]
 crate-type = ["rlib"]
+
+[features]
+cube = []

@@ -2,6 +2,10 @@
 //! No firmware addresses or private memory layouts are used by this module.
 #![no_std]
 
+#[cfg(feature = "cube")]
+mod cube;
+
+#[cfg(not(feature = "cube"))]
 extern "C" {
     fn chaos_fs_read(path: *const u8, out: *mut u8, cap: u32) -> i32;
     /// CPU in tenths of a percent; capacities in KiB. Each unavailable metric
@@ -10,10 +14,14 @@ extern "C" {
         storage_used: u32, storage_total: u32);
 }
 
+#[cfg(not(feature = "cube"))]
 const CPU: &[u8] = b"/proc/cpuload\0";
+#[cfg(not(feature = "cube"))]
 const MEMORY: &[u8] = b"/proc/meminfo\0";
+#[cfg(not(feature = "cube"))]
 const STORAGE: &[u8] = b"/proc/fs/usage\0";
 
+#[cfg(not(feature = "cube"))]
 #[no_mangle]
 pub extern "C" fn chaos_module_init() {
     unsafe { chaos_resource_publish_v1(-1, 0, 0, 0, 0); }
@@ -164,6 +172,7 @@ fn sample(mut read: impl FnMut(Metric, &mut [u8]) -> i32) -> Sample {
     Sample { cpu_tenths, memory_used_kib, memory_total_kib, storage_used_kib, storage_total_kib }
 }
 
+#[cfg(not(feature = "cube"))]
 #[no_mangle]
 pub extern "C" fn chaos_module_tick() {
     let data = sample(|metric, buffer| {
@@ -182,9 +191,9 @@ pub extern "C" fn chaos_module_tick() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "cube")))]
 extern crate std;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "cube")))]
 mod tests {
     use super::*;
     use std::{vec::Vec, sync::Mutex};

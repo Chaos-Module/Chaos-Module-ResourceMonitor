@@ -1,5 +1,25 @@
 # Chaos-Module-ResourceMonitor
 
+资源监测 0.2.0 由 Chaos Core 作为 Cube 功能包加载。启用后，Chaos 首页的 CPU、内存和存储读数由模块提供。首页离开或息屏时停止采样，停用后读数清空。同次启动重新投递可恢复读数，设置目录由宿主保留。
+
+模块使用 Chaos Core 公布的 CBA1 资源采样扩展。激活时注册采样回调，只在首页刷新时读取宿主提供的 CPU、用户内存与数据分区输入。P67 与 N67 使用同一业务源码并分别构建。
+
+在支持该扩展的 Chaos Core 源码目录执行，目标可选 `p67-3.101.043` 或 `n67-3.1.190`。
+
+```sh
+module=modules/Chaos-Module-ResourceMonitor
+target=p67-3.101.043
+out=build/$target/resource-cube
+python "$module/cube/make_icon.py" "$out/icon.bin"
+python -m toolchain.cube_authoring --target "$target" --source "$module/src/lib.rs" \
+  --manifest "$module/cube/manifest.json" --icon "$out/icon.bin" --output "$out/resource_monitor.cube"
+python build.py --target "$target" --approve-cube "$out/resource_monitor.cube"
+```
+
+同步器投递 `dist/<target>/cube-intake/resource_monitor.cube`。主机与 ARM 验证按 Core 路线图登记。
+
+## 迁移前的静态宿主
+
 通过宿主 `chaos_fs_read` 读取 NuttX procfs，独立解析并发布 CPU、用户堆内存和数据分区存储；不访问固件地址或私有结构。宿主负责 UI owner 线程、调用周期与停用，模块不创建定时器。
 
 | 指标 | 输入契约 | 行为 |
