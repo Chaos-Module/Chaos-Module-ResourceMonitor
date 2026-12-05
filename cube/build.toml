@@ -1,0 +1,6 @@
+schema = 1
+source = "src/lib.rs"
+targets = ["p67-3.101.043", "n67-3.1.190"]
+
+[icon]
+script = "cube/make_icon.py"
