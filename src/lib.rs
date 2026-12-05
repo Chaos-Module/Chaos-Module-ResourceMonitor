@@ -123,20 +123,63 @@ fn storage_kib(bytes: &[u8]) -> Option<(u32, u32)> {
     root
 }
 
-fn read<'a>(path: &[u8], buffer: &'a mut [u8]) -> Option<&'a [u8]> {
-    let length = unsafe { chaos_fs_read(path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum Metric {
+    Cpu = 1,
+    Memory = 2,
+    Storage = 3,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Sample {
+    cpu_tenths: i32,
+    memory_used_kib: u32,
+    memory_total_kib: u32,
+    storage_used_kib: u32,
+    storage_total_kib: u32,
+}
+
+fn available_bytes(buffer: &[u8], length: i32) -> Option<&[u8]> {
     // A full buffer may have cut a row. Never treat truncated procfs as a sample.
     if length <= 0 || length as usize >= buffer.len() { return None; }
     Some(&buffer[..length as usize])
 }
 
+fn sample(mut read: impl FnMut(Metric, &mut [u8]) -> i32) -> Sample {
+    let mut buffer = [0u8; 1024];
+    let cpu_buffer = &mut buffer[..64];
+    let length = read(Metric::Cpu, cpu_buffer);
+    let cpu_tenths = available_bytes(cpu_buffer, length)
+        .and_then(cpu_tenths)
+        .map(|value| value as i32)
+        .unwrap_or(-1);
+    let length = read(Metric::Memory, &mut buffer);
+    let (memory_used_kib, memory_total_kib) =
+        available_bytes(&buffer, length).and_then(memory_kib).unwrap_or((0, 0));
+    let length = read(Metric::Storage, &mut buffer);
+    let (storage_used_kib, storage_total_kib) =
+        available_bytes(&buffer, length).and_then(storage_kib).unwrap_or((0, 0));
+    Sample { cpu_tenths, memory_used_kib, memory_total_kib, storage_used_kib, storage_total_kib }
+}
+
 #[no_mangle]
 pub extern "C" fn chaos_module_tick() {
-    let mut buffer = [0u8; 1024];
-    let cpu = read(CPU, &mut buffer[..64]).and_then(cpu_tenths).map(|n| n as i32).unwrap_or(-1);
-    let (memory_used, memory_total) = read(MEMORY, &mut buffer).and_then(memory_kib).unwrap_or((0, 0));
-    let (storage_used, storage_total) = read(STORAGE, &mut buffer).and_then(storage_kib).unwrap_or((0, 0));
-    unsafe { chaos_resource_publish_v1(cpu, memory_used, memory_total, storage_used, storage_total); }
+    let data = sample(|metric, buffer| {
+        let path = match metric {
+            Metric::Cpu => CPU,
+            Metric::Memory => MEMORY,
+            Metric::Storage => STORAGE,
+        };
+        unsafe { chaos_fs_read(path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+    });
+    unsafe {
+        chaos_resource_publish_v1(
+            data.cpu_tenths, data.memory_used_kib, data.memory_total_kib,
+            data.storage_used_kib, data.storage_total_kib,
+        );
+    }
 }
 
 #[cfg(test)]
