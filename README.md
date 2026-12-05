@@ -1,8 +1,8 @@
 # Chaos-Module-ResourceMonitor
 
-资源监测 0.2.0 由 Chaos Core 作为 Cube 功能包加载。启用后，Chaos 首页的 CPU、内存和存储读数由模块提供。首页离开或息屏时停止采样，停用后读数清空。同次启动重新投递可恢复读数，设置目录由宿主保留。
+资源监测 0.3.0 由 Chaos Core 作为 Cube 功能包加载。模块在激活时自行注册 CPU、内存和存储三张主页卡片，声明标题、顺序、进度条与刷新回调。Core 使用强制依赖的 Chaos-UI-Components 渲染这些注册项，不再预留业务卡片。首页离开或息屏时停止采样，停用成功后卡片移除、工具区前移。停用失败保留注册和显示。同次启动重新投递可恢复读数，设置目录由宿主保留。
 
-模块使用 Chaos Core 公布的 CBA1 资源采样扩展。激活时注册采样回调，只在首页刷新时读取宿主提供的 CPU、用户内存与数据分区输入。P67 与 N67 使用同一业务源码并分别构建。
+模块使用 Chaos Core SDK 的 CBA1 可选主页扩展 `HomeHostApi`，核对表长至少28字节后调用 `register_home_cards`。每项定义、标题及回调均由本模块提供；读数格式化同样在本模块，只在首页刷新时读取宿主提供的 CPU、用户内存与数据分区输入。旧24字节采样宿主被拒绝，不回退到固定占位卡片。P67 与 N67 使用同一业务源码并分别构建。
 
 在支持该扩展的 Chaos Core 源码目录执行，目标可选 `p67-3.101.043` 或 `n67-3.1.190`。
 
@@ -16,7 +16,7 @@ python -m toolchain.cube_authoring --target "$target" --source "$module/src/lib.
 python build.py --target "$target" --approve-cube "$out/resource_monitor.cube"
 ```
 
-同步器投递 `dist/<target>/cube-intake/resource_monitor.cube`。主机与 ARM 验证按 Core 路线图登记。
+同步器投递 `dist/<target>/cube-intake/resource_monitor.cube`。主机与 ARM 验证按 Core 路线图登记。`cube` Cargo feature 引用独立版本的 chaos-sdk；独立 Cargo 使用本地SDK时通过 patch.crates-io 配置路径，Core authoring 自动传入当前SDK。
 
 ## 迁移前的静态宿主
 

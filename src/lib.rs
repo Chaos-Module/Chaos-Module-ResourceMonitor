@@ -131,6 +131,7 @@ fn storage_kib(bytes: &[u8]) -> Option<(u32, u32)> {
     root
 }
 
+#[cfg(not(feature="cube"))]
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum Metric {
@@ -139,6 +140,7 @@ enum Metric {
     Storage = 3,
 }
 
+#[cfg(not(feature="cube"))]
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Sample {
@@ -149,12 +151,14 @@ struct Sample {
     storage_total_kib: u32,
 }
 
+#[cfg(not(feature="cube"))]
 fn available_bytes(buffer: &[u8], length: i32) -> Option<&[u8]> {
     // A full buffer may have cut a row. Never treat truncated procfs as a sample.
     if length <= 0 || length as usize >= buffer.len() { return None; }
     Some(&buffer[..length as usize])
 }
 
+#[cfg(not(feature="cube"))]
 fn sample(mut read: impl FnMut(Metric, &mut [u8]) -> i32) -> Sample {
     let mut buffer = [0u8; 1024];
     let cpu_buffer = &mut buffer[..64];
