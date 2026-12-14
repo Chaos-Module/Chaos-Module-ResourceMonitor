@@ -48,3 +48,5 @@ Core支持从本仓`cube/build.toml`发现Cube构建源和目标。主仓使用
 `python3 build.py --target p67-3.101.043 --approve-cube all`编译所有兼容官方模块；
 `python3 build.py --all --approve-cube all`按各自目标分别编译。无需外部Cube工具仓。
 构建要求子仓工作树清洁并匹配主仓gitlink；产物、源提交和排除项记录在Core构建报告中。
+
+P65 3.100.031 手动构建使用 `manual-home` 暴露同一套 C ABI 注册、读取和停用回调，由手动宿主提供 panic handler。仅在 `module.toml` 的 manual_home 目标启用，未开放 P65 独立 Cube 安装。

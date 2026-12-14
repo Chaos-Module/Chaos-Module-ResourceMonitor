@@ -5,6 +5,9 @@
 #[cfg(feature = "cube")]
 mod cube;
 
+#[cfg(feature = "manual-home")]
+pub use cube::{activate, deactivate};
+
 #[cfg(not(feature = "cube"))]
 extern "C" {
     fn chaos_fs_read(path: *const u8, out: *mut u8, cap: u32) -> i32;

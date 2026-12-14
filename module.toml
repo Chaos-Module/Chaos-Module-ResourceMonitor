@@ -21,3 +21,7 @@ requires = ["sdk.metrics.publish.v1", "sdk.fs.read"]
 [ui]
 page = false
 title = "资源占用检测"
+
+# Static home provider only. This does not enable independent Cube loading.
+[manual_home]
+targets = ["p65-3.100.031"]

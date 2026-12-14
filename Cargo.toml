@@ -9,6 +9,7 @@ description = "Chaos module: CPU / memory / storage utilisation sampling"
 crate-type = ["rlib"]
 
 [features]
+manual-home = ["cube"]
 cube = ["dep:chaos-sdk"]
 
 [dependencies]

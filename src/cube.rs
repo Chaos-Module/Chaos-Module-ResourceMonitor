@@ -3,8 +3,9 @@
 use core::{ffi::c_void, mem, ptr};
 
 use crate::{cpu_tenths,memory_kib,storage_kib};
-use chaos_sdk::cube::{HomeCard,HomeCardValue,ReadResource,HomeHostApi as ResourceHost,HOME_CARDS_FLAG};
+use chaos_sdk::cube::{HomeCard,HomeCardValue,ReadResource,HomeHostApi as ResourceHost};
 
+#[cfg(not(feature = "manual-home"))]
 #[repr(C)]
 struct Descriptor {
     size: u32,
@@ -21,10 +22,12 @@ struct Descriptor {
 
 #[cfg(target_pointer_width = "32")]
 const _: () = {
+    #[cfg(not(feature = "manual-home"))]
     assert!(mem::size_of::<Descriptor>() == 40);
     assert!(mem::size_of::<ResourceHost>() == 28);
 };
 
+#[cfg(not(feature = "manual-home"))]
 #[used]
 #[no_mangle]
 static cube_plugin: Descriptor = Descriptor {
@@ -32,7 +35,7 @@ static cube_plugin: Descriptor = Descriptor {
     magic: u32::from_le_bytes(*b"CBA1"),
     abi: 1,
     id: &b"resource_monitor\0"[0],
-    page_count: HOME_CARDS_FLAG,
+    page_count: chaos_sdk::cube::HOME_CARDS_FLAG,
     activate,
     deactivate,
     title: None,
@@ -40,7 +43,7 @@ static cube_plugin: Descriptor = Descriptor {
     event: None,
 };
 
-unsafe extern "C" fn activate(host: *const c_void) -> i32 {
+pub unsafe extern "C" fn activate(host: *const c_void) -> i32 {
     let header = host.cast::<[u32; 2]>();
     if header.is_null() || !header.is_aligned() {
         return -22;
@@ -53,7 +56,7 @@ unsafe extern "C" fn activate(host: *const c_void) -> i32 {
     let Some(register)=host.register_home_cards else{return -71;};
     register(host.owner,CARDS.as_ptr(),CARDS.len() as u32)
 }
-extern "C" fn deactivate()->i32 {0}
+pub extern "C" fn deactivate()->i32 {0}
 
 const fn card(key:u32,title:&[u8],progress:bool)->HomeCard {
     let mut text=[0;64];let mut i=0;
@@ -108,7 +111,7 @@ fn percent(used:u32,total:u32)->i32 {
     result
 }
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", not(feature = "manual-home")))]
 #[panic_handler]
 fn panic(_info:&core::panic::PanicInfo)->! {loop {core::hint::spin_loop();}}
 
