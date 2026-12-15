@@ -4,7 +4,7 @@
 # manifest describes intent, not a verified dynamic-load contract.
 
 schema = 1
-targets = ["p67-3.101.043", "n67-3.1.190"]
+targets = ["p67-3.101.043", "p67-4.103.053", "n67-3.1.190"]
 id = "resource_monitor"
 display_name = "资源占用检测"
 version = "0.1.0"
