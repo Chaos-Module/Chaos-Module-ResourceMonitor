@@ -68,19 +68,23 @@ fn cpu_tenths(bytes: &[u8]) -> Option<u32> {
     if count == 0 { None } else { Some(sum / count) }
 }
 
-// NuttX procfs has both name-last/seven-column and name-first/six-column
-// schemas. Select the exact user heap in either, never another heap or Linux
-// MemTotal/MemAvailable. Both schemas report capacities in bytes.
+// Some NuttX builds replace "largest" with two high-water columns.
+// Require their exact header so an extra field on a legacy row is rejected.
 fn memory_kib(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut high_water = false;
     for line in bytes.split(|&c| c == b'\n') {
         let mut fields = tokens(line);
         let Some(first) = fields.next() else { continue; };
+        if first == b"total" {
+            high_water = fields.eq([b"used".as_slice(), b"free", b"maxused", b"maxfree", b"nused", b"nfree"]);
+            continue;
+        }
         let name_first = first == b"Umem:";
         if !name_first && tokens(line).last() != Some(b"Umem".as_slice()) { continue; }
         let total = decimal(if name_first { fields.next()? } else { first })?;
         let used = decimal(fields.next()?)?;
         let free = decimal(fields.next()?)?;
-        let remaining_columns = if name_first { 3 } else { 4 };
+        let remaining_columns = if name_first && !high_water { 3 } else { 4 };
         for _ in 0..remaining_columns { decimal(fields.next()?)?; }
         if (!name_first && fields.next() != Some(b"Umem".as_slice())) || fields.next().is_some()
             || total < 1024 || used > total || free > total { return None; }
@@ -269,6 +273,14 @@ mod tests {
         assert_eq!(memory_kib(b"\tUmem:\t8193 2049 6144 1024 2 1\r\n"), Some((2, 8)));
         assert_eq!(memory_kib(b"Umem: 8192 0 8192 8192 0 1\n"), Some((0, 8)));
     }
+    #[test]
+    fn memory_high_water_header_requires_all_seven_fields() {
+        let sample = b"     total used free maxused maxfree nused nfree\n GImageCache: 10485760 1999216 8486544 2045648 8486544 5 1\n     Umem: 22545984 14639508 7906476 15976472 7820336 584 59\n";
+        assert_eq!(memory_kib(sample), Some((14639508 / 1024, 22545984 / 1024)));
+        assert_eq!(memory_kib(b"total used free maxused maxfree nused nfree\nUmem: 8192 2048 6144 3072 4096 2\n"), None);
+        assert_eq!(memory_kib(b"total used free maxused maxfree nused nfree\nUmem: 8192 2048 6144 bad 4096 2 1\n"), None);
+    }
+
     #[test]
     fn name_first_heap_schema_rejects_missing_corrupt_and_extra_columns() {
         for data in [b"Kmem: 8192 2048 6144 1024 2 1".as_slice(),

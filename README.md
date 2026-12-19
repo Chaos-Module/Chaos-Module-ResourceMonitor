@@ -25,7 +25,7 @@ python build.py --target "$target" --approve-cube "$out/resource_monitor.cube"
 | 指标 | 输入契约 | 行为 |
 |---|---|---|
 | CPU | `/proc/cpuload` 的百分数字符串 | 内核已计算 busy 比率，首次采样即可发布，保留一位小数；精确 p67 AP 输出 CPU0 一行 |
-| 内存 | `/proc/meminfo`：七个数字列 + heap 名称，或 `heap:` + 六个数字列 | 精确选择 `Umem`，total/used/free 为 bytes，转 KiB 发布；两种格式分别由 p67 / n67 精确 AP 核实 |
+| 内存 | `/proc/meminfo`：七个数字列 + heap 名称，或 `heap:` + 六列，含 maxused/maxfree 表头时为七列 | 精确选择 `Umem`，total/used/free 为 bytes，转 KiB 发布；p67 / n67 已核实，第三种格式见 P65 3.100.031 Mirage 的实际输出 |
 | 存储 | `/proc/fs/usage`：filesystem、total、used、available、mount | 各列独立解释 B/K/M/G/T（1024进制），优先 `/data` 挂载，否则 `/` |
 
 没有沿用 Linux jiffy/MemAvailable 假设。数据错误、缺失、截断或容量关系无效时仅使对应指标失效，不回填旧值或伪造测量。
